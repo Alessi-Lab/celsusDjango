@@ -20,10 +20,11 @@ class IsFileOwnerOrPublic(BasePermission):
         return bool(request.user and request.user.is_authenticated and request.user in obj.project.owners.all())
 
 class IsNonUserPostAllow(BasePermission):
-    def has_object_permission(self, request, view, obj):
+    def has_permission(self, request, view):
         if settings.CURTAIN_ALLOW_NON_USER_POST:
-            if request.method == "POST":
+            if request.method == "POST" or request.method == "PUT":
                 return True
+        return False
 class IsCurtainOwnerOrPublic(BasePermission):
     def has_object_permission(self, request, view, obj):
         if obj.enable:
@@ -67,10 +68,37 @@ class IsCurtainOwner(BasePermission):
         return False
 
 
+class IsAdminUserOrCurtainOwner(BasePermission):
+    """
+    Allows access only to staff users or owners of the Curtain object.
+
+    Unlike `permissions.IsAdminUser | IsCurtainOwner`, this checks staff status
+    at the object level too. `IsAdminUser` never overrides `has_object_permission`,
+    so it inherits `BasePermission`'s default of `True` - ORing it with another
+    permission makes the object-level check always pass, regardless of ownership.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated)
+
+    def has_object_permission(self, request, view, obj):
+        if request.user.is_staff:
+            return True
+        return bool(request.user in obj.owners.all())
+
+
 class IsDataFilterListOwner(BasePermission):
     def has_object_permission(self, request, view, obj):
         if bool(request.user and request.user.is_authenticated):
             return bool(request.user == obj.user)
+
+
+class IsCollectionOwner(BasePermission):
+    """
+    Permission to check if the user is the owner of the collection.
+    """
+    def has_object_permission(self, request, view, obj):
+        if bool(request.user and request.user.is_authenticated):
+            return bool(request.user == obj.owner)
         return False
 
 class HasUserAPIKey(BaseHasAPIKey):

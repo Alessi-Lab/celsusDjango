@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 import os
 from pathlib import Path
+from datetime import timedelta
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -39,6 +40,7 @@ INSTALLED_APPS = [
     "whitenoise.runserver_nostatic",
     'django.contrib.staticfiles',
     'channels',
+    'request',
     'curtain.apps.CurtainConfig',
     'corsheaders',
     'rest_framework',
@@ -48,9 +50,9 @@ INSTALLED_APPS = [
     'django_filters',
     'dbbackup',
     'storages',
-    'request',
     'django_rq',
-    'django_extensions'
+    'django_extensions',
+    'drf_chunked_upload'
 ]
 
 MIDDLEWARE = [
@@ -136,6 +138,10 @@ USE_TZ = True
 
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / "staticfiles"
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
 
@@ -160,6 +166,20 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.LimitOffsetPagination',
     'PAGE_SIZE': 20,
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '5000/hour',
+        'user': '10000/hour',
+        'burst': '1000/minute',
+        'sustained': '100000/day',
+        'upload': '500/hour',
+        'chunked_upload': '5000/hour',
+        'create': '1000/hour',
+        'auth': '100/minute',
+    }
 }
 
 
@@ -178,6 +198,7 @@ CORS_ALLOW_HEADERS = [
     "accept-encoding",
     "authorization",
     "content-type",
+    "content-range",
     "dnt",
     "origin",
     "user-agent",
@@ -191,6 +212,7 @@ REQUEST_IGNORE_PATHS = [
     "/admin",
     "/static",
     "/logout",
+    "/health/",
     r'^stats/download/',
 ]
 
@@ -199,6 +221,13 @@ CURTAIN_ALLOW_NON_STAFF_DELETE = False
 CURTAIN_ALLOW_NON_USER_POST = False
 CURTAIN_DEFAULT_USER_LINK_LIMIT = 0
 CURTAIN_DEFAULT_USER_CAN_POST = True
+CURTAIN_ALLOW_USER_SET_PERMANENT = False
+
+# Umami Analytics Configuration
+UMAMI_WEBSITE_ID = os.environ.get('UMAMI_WEBSITE_ID', '')
+UMAMI_WEBSITE_ID_CURTAIN = os.environ.get('UMAMI_WEBSITE_ID_CURTAIN', UMAMI_WEBSITE_ID)
+UMAMI_WEBSITE_ID_CURTAINPTM = os.environ.get('UMAMI_WEBSITE_ID_CURTAINPTM', UMAMI_WEBSITE_ID)
+UMAMI_URL = os.environ.get('UMAMI_URL', '')
 
 # API Key settings
 API_KEY_CUSTOM_HEADER = "HTTP_X_API_KEY"
@@ -221,6 +250,13 @@ REDIS_PORT = os.environ.get("REDIS_PORT", "6379")
 REDIS_DB = os.environ.get("REDIS_DB", "0")
 REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD", "")
 REDIS_URL = f"redis://:{REDIS_PASSWORD}@{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}"
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': REDIS_URL,
+    }
+}
 
 REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = (
             "rest_framework.renderers.JSONRenderer",
@@ -262,9 +298,30 @@ DATACITE_MAX_DOI_PER_DAY_PER_USER = int(os.environ.get("DATACITE_MAX_DOI_PER_DAY
 if os.environ.get("DATACITE_TEST_MODE") == "False":
     DATACITE_TEST_MODE = False
 
-
-
-
+if os.environ.get("WORKING_ENV") == "DEBUG":
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': os.environ.get('POSTGRES_NAME'),
+            'USER': os.environ.get('POSTGRES_USER'),
+            'PASSWORD': os.environ.get('POSTGRES_PASSWORD'),
+            'HOST': os.environ.get('POSTGRES_HOST', 'db'),
+            'PORT': int(os.environ.get('POSTGRES_PORT', '5432')),
+            'CONN_MAX_AGE': 600,  # Keep connections alive for 10 minutes
+            'OPTIONS': {
+                'connect_timeout': 10,
+            },
+        },
+    }
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {
+                "hosts": [REDIS_URL],
+                "symmetric_encryption_keys": [SECRET_KEY]
+            },
+        },
+    }
 
 if os.environ.get("WORKING_ENV") == "PRODUCTION":
     EMAIL_BACKEND = 'django_ses.SESBackend'
@@ -285,6 +342,10 @@ if os.environ.get("WORKING_ENV") == "PRODUCTION":
             'PASSWORD': os.environ.get('POSTGRES_PASSWORD'),
             'HOST': os.environ.get('POSTGRES_HOST', 'db'),
             'PORT': int(os.environ.get('POSTGRES_PORT', '5432')),
+            'CONN_MAX_AGE': 600,  # Keep connections alive for 10 minutes
+            'OPTIONS': {
+                'connect_timeout': 10,
+            },
         },
     }
     CHANNEL_LAYERS = {
@@ -355,7 +416,7 @@ if os.environ.get("WORKING_ENV") == "PRODUCTION":
     if os.environ.get("CURTAIN_ALLOW_NON_USER_POST"):
         v = int(os.environ.get("CURTAIN_ALLOW_NON_USER_POST"))
         if v == 1:
-            CURTAIN_ALLOW_NON_USER_POST = True
+            CURTAIN_ALLOW_NON_USER_POST  = True
         else:
             CURTAIN_ALLOW_NON_USER_POST = False
     if os.environ.get("CURTAIN_DEFAULT_USER_LINK_LIMIT"):
@@ -368,3 +429,38 @@ if os.environ.get("WORKING_ENV") == "PRODUCTION":
             CURTAIN_DEFAULT_USER_CAN_POST = True
         else:
             CURTAIN_DEFAULT_USER_CAN_POST = False
+    if os.environ.get("CURTAIN_ALLOW_USER_SET_PERMANENT"):
+        v = int(os.environ.get("CURTAIN_ALLOW_USER_SET_PERMANENT"))
+        if v == 1:
+            CURTAIN_ALLOW_USER_SET_PERMANENT = True
+        else:
+            CURTAIN_ALLOW_USER_SET_PERMANENT = False
+
+GLOBUS_CLIENT_ID = os.environ.get("GLOBUS_CLIENT_ID", "")
+GLOBUS_REFRESH_TOKEN = os.environ.get("GLOBUS_REFRESH_TOKEN", "")
+
+SITE_DOMAIN = os.environ.get("SITE_DOMAIN", "")
+
+DRF_CHUNKED_UPLOAD_PATH = "chunked_uploads"
+DRF_CHUNKED_UPLOAD_ABSTRACT_MODEL = False
+DRF_CHUNKED_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024 * 2
+DRF_CHUNKED_UPLOAD_USER_RESTRICTED = True
+DRF_CHUNKED_UPLOAD_COMPLETE_EXT = ".done"
+DRF_CHUNKED_UPLOAD_INCOMPLETE_EXT = ".part"
+DRF_CHUNKED_UPLOAD_CHECKSUM = "sha256"
+
+JWT_ACCESS_TOKEN_LIFETIME_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_LIFETIME_MINUTES", "60"))
+JWT_REFRESH_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REFRESH_TOKEN_LIFETIME_DAYS", "1"))
+JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS", "30"))
+JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS", "90"))
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=JWT_ACCESS_TOKEN_LIFETIME_MINUTES),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=JWT_REFRESH_TOKEN_LIFETIME_DAYS),
+    'ROTATE_REFRESH_TOKENS': False,
+    'BLACKLIST_AFTER_ROTATION': False,
+    'UPDATE_LAST_LOGIN': True,
+    'ALGORITHM': 'HS256',
+    'SIGNING_KEY': SECRET_KEY,
+    'AUTH_HEADER_TYPES': ('Bearer',),
+}

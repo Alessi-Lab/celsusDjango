@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timedelta
 
 import django_rq
@@ -7,22 +8,31 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.db.models import Count
 from django.db.models.functions import TruncDay, TruncWeek
-from rest_framework import status
+from django.http import FileResponse, Http404
+from rest_framework import status, serializers
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, AccessToken
+from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework.response import Response
 from rq.job import Job
 from scipy.stats import ttest_ind
 
-from curtain.models import User, ExtraProperties, SocialPlatform, Curtain, UserAPIKey
+from django.contrib.auth.base_user import BaseUserManager
+from django.utils.crypto import get_random_string
+from curtain.models import User, ExtraProperties, SocialPlatform, Curtain, UserAPIKey, DataCite
+from curtain.storage import DataCiteLocalStorage
 from curtainbe import settings
 import requests
 from request.models import Request
 from curtain.worker_tasks import compare_session
-
+import kinase_library as kl
 
 class LogoutView(APIView):
+    """
+    View to handle user logout by blacklisting the refresh token.
+    """
     permission_classes = (IsAuthenticated,)
     # only access this view if user is authenticated
 
@@ -39,6 +49,9 @@ class LogoutView(APIView):
 
 # View to get user information
 class UserView(APIView):
+    """
+    View to get information about the currently authenticated user.
+    """
     permission_classes = (IsAuthenticated,)
     # only access this view if user is authenticated
 
@@ -79,6 +92,10 @@ class UserView(APIView):
 
 # View for handling ORCID OAuth
 class ORCIDOAUTHView(APIView):
+    """
+    View to handle the OAuth2 flow for ORCID authentication.
+    It exchanges an authorization code for an access token and creates or logs in a user.
+    """
     permission_classes = (AllowAny,)
     # user can post to this view without being authenticated
     # this view will handle the OAuth process
@@ -106,68 +123,166 @@ class ORCIDOAUTHView(APIView):
                 # get the user from the ORCID ID
                 user = User.objects.filter(username=data["orcid"]).first()
 
-                # print(user)
-                # check if the user exists
                 if user:
-                    # check if the user has been assigned a social platform
                     social = SocialPlatform.objects.filter(name="ORCID").first()
+
+                    if not hasattr(user, 'extraproperties'):
+                        ex = ExtraProperties(user=user)
+                        ex.save()
+                        user.refresh_from_db()
+
                     if social:
-                        if social is not user.extraproperties.social_platform:
-                            # assign the user to the social platform
+                        if user.extraproperties.social_platform != social:
                             user.extraproperties.social_platform = social
                             user.extraproperties.save()
-                    # create a refresh token for the user
+                    remember_me = self.request.data.get("remember_me", False)
                     refresh_token = RefreshToken.for_user(user)
-                    #user.is_authenticated = True
-                    #user.save()
-                    return Response(data={"refresh": str(refresh_token), "access": str(refresh_token.access_token)})
-                else:
-                    # create a new user with the ORCID ID as the username
-                    user = User.objects.create_user(username=data["orcid"],
-                                                    password=User.objects.make_random_password())
-                    #user.is_authenticated = True
 
-                    #user.save()
-                    # create a new ExtraProperties object for the user
+                    if remember_me:
+                        refresh_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
+                        access_token = refresh_token.access_token
+                        access_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
+                    else:
+                        access_token = refresh_token.access_token
+
+                    return Response(data={"refresh": str(refresh_token), "access": str(access_token)})
+                else:
+                    user = User.objects.create_user(username=data["orcid"],
+                                                    password=get_random_string(50))
+                    user.save()
                     ex = ExtraProperties(user=user)
                     ex.save()
-                    # assign the user to the ORCID social platform
-                    social = SocialPlatform.objects.get_or_create(SocialPlatform(name="ORCID"))
-                    social.save()
+                    social, created = SocialPlatform.objects.get_or_create(name="ORCID")
                     ex.social_platform = social
                     ex.save()
-                    # create a refresh token for the user
+                    remember_me = self.request.data.get("remember_me", False)
                     refresh_token = RefreshToken.for_user(user)
-                    return Response(data={"refresh": str(refresh_token), "access": str(refresh_token.access_token)})
-            except:
+
+                    if remember_me:
+                        refresh_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
+                        access_token = refresh_token.access_token
+                        access_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
+                    else:
+                        access_token = refresh_token.access_token
+
+                    return Response(data={"refresh": str(refresh_token), "access": str(access_token)})
+            except Exception as e:
+                import traceback
+                print("ORCID Login Error:")
+                print(e)
+                traceback.print_exc()
+                if 'data' in locals():
+                    print("ORCID Data:", data)
                 return Response(status=status.HTTP_400_BAD_REQUEST)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
+
+class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """
+    Custom serializer to handle 'remember_me' parameter.
+    """
+    remember_me = serializers.BooleanField(default=False, required=False, write_only=True)
+
+    def validate(self, attrs):
+        remember_me = attrs.pop('remember_me', False)
+
+        if remember_me:
+            from rest_framework_simplejwt.settings import api_settings
+            from rest_framework.exceptions import AuthenticationFailed
+            from django.contrib.auth import authenticate
+
+            authenticate_kwargs = {
+                self.username_field: attrs[self.username_field],
+                'password': attrs['password'],
+            }
+
+            self.user = authenticate(**authenticate_kwargs)
+
+            if self.user is None or not self.user.is_active:
+                raise AuthenticationFailed('No active account found with the given credentials')
+
+            refresh = RefreshToken.for_user(self.user)
+            refresh.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
+            access = refresh.access_token
+            access.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
+
+            return {
+                'refresh': str(refresh),
+                'access': str(access),
+            }
+        else:
+            return super().validate(attrs)
+
+
+class CustomTokenObtainPairView(TokenObtainPairView):
+    """
+    Custom token view that supports 'remember_me' parameter.
+    """
+    serializer_class = CustomTokenObtainPairSerializer
+
+
 # Get general site properties
 class SitePropertiesView(APIView):
+    """
+    View to return general site-wide settings and properties.
+    """
     permission_classes = (AllowAny,)
-    # user can get this view without being authenticated
 
     def get(self, request, format=None):
+        app_type = request.query_params.get('app', '').lower()
+
+        umami_website_id = settings.UMAMI_WEBSITE_ID
+        if app_type == 'curtainptm':
+            umami_website_id = settings.UMAMI_WEBSITE_ID_CURTAINPTM
+        elif app_type == 'curtain':
+            umami_website_id = settings.UMAMI_WEBSITE_ID_CURTAIN
+
         return Response(data={
-            "non_user_post": settings.CURTAIN_ALLOW_NON_USER_POST
+            "non_user_post": settings.CURTAIN_ALLOW_NON_USER_POST,
+            "allow_user_set_permanent": settings.CURTAIN_ALLOW_USER_SET_PERMANENT,
+            "expiry_duration_options": [3, 6],
+            "default_expiry_duration_months": 3,
+            "jwt_access_token_lifetime_minutes": settings.JWT_ACCESS_TOKEN_LIFETIME_MINUTES,
+            "jwt_refresh_token_lifetime_days": settings.JWT_REFRESH_TOKEN_LIFETIME_DAYS,
+            "jwt_remember_me_access_token_lifetime_days": settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS,
+            "jwt_remember_me_refresh_token_lifetime_days": settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS,
+            "umami_website_id": umami_website_id,
+            "umami_url": settings.UMAMI_URL,
+            "orcid_client_id": settings.ORCID.get('client_id', '')
         })
 
 # Kinase Library Proxy view for getting kinase scores
 class KinaseLibraryProxyView(APIView):
+    """
+    A proxy view to the external Kinase Library API for scoring sequences.
+    """
     permission_classes = (AllowAny,)
     # user can get this view without being authenticated
 
     def get(self, request, format=None):
         # check if the request contains the sequence
         if request.query_params['sequence']:
-            res = requests.get(f"https://kinase-library.phosphosite.org/api/scorer/score-site/{request.query_params['sequence']}/")
-            return Response(data=res.json())
+            # index of s/t/y in the sequence case sensitive
+            letters = ['s', 't', 'y']
+            if not any(letter in request.query_params['sequence'].lower() for letter in letters):
+                return Response(status=status.HTTP_400_BAD_REQUEST)
+            for letter in letters:
+                pos = str.find(request.query_params['sequence'], letter)
+                if pos != -1:
+                    s = kl.Substrate(request.query_params['sequence'], phos_pos=pos+1)
+                    #res = requests.get(f"https://kinase-library.phosphosite.org/api/scorer/score-site/{request.query_params['sequence']}/")
+                    res = s.predict()
+                    res = res.reset_index()
+                    data = res.to_dict("records")
+                    return Response(data=data)
         # if the request does not contain the sequence, return a 400 error
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
 # View for getting Curtain download stats
 class DownloadStatsView(APIView):
+    """
+    View to get the total number of Curtain downloads.
+    """
     permission_classes = (AllowAny,)
     # user can get this view without being authenticated
 
@@ -180,6 +295,10 @@ class DownloadStatsView(APIView):
         })
 
 class StatsView(APIView):
+    """
+    View to get more detailed statistics about Curtain usage,
+    including downloads and creations per day and per week.
+    """
     permission_classes = (AllowAny,)
 
     def get(self, request, last_n_days, format=None):
@@ -213,15 +332,51 @@ class StatsView(APIView):
         })
 
 class InteractomeAtlasProxyView(APIView):
+    """
+    A proxy view to the Interactome Atlas API.
+    """
     permission_classes = (AllowAny,)
 
     def post(self, request, format=None):
-        if request.data["link"]:
-            res = requests.get(request.data["link"].replace("https", "http"))
-            return Response(data=res.json())
-        return Response(status=status.HTTP_400_BAD_REQUEST)
+        link = request.data.get("link")
+        if not link:
+            return Response(
+                data={"error": "Missing 'link' parameter"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            url = link.replace("http://", "https://").replace("www.interactome-atlas.org", "interactome-atlas.org")
+            res = requests.get(url, timeout=30)
+            res.raise_for_status()
+
+            content_type = res.headers.get('Content-Type', '')
+            if 'application/json' in content_type:
+                return Response(data=res.json())
+            else:
+                try:
+                    return Response(data=res.json())
+                except requests.exceptions.JSONDecodeError:
+                    return Response(
+                        data={"error": "External API returned non-JSON response", "content_type": content_type},
+                        status=status.HTTP_502_BAD_GATEWAY
+                    )
+
+        except requests.exceptions.Timeout:
+            return Response(
+                data={"error": "Request to external API timed out"},
+                status=status.HTTP_504_GATEWAY_TIMEOUT
+            )
+        except requests.exceptions.RequestException as e:
+            return Response(
+                data={"error": f"Failed to reach external API: {str(e)}"},
+                status=status.HTTP_502_BAD_GATEWAY
+            )
 
 class PrimitiveStatsTestView(APIView):
+    """
+    A view to perform a primitive statistical t-test on provided data.
+    """
     permission_classes = (AllowAny,)
 
     def post(self, request, format=None):
@@ -236,6 +391,10 @@ class PrimitiveStatsTestView(APIView):
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
 class CompareSessionView(APIView):
+    """
+    A view to initiate a background job to compare data from multiple Curtain sessions.
+    It uses Django Channels to send real-time feedback to the client.
+    """
     permission_classes = (AllowAny,)
 
     def post(self, request, format=None):
@@ -269,6 +428,9 @@ class CompareSessionView(APIView):
 
 
 class JobResultView(APIView):
+    """
+    A view to check the status and result of a background job.
+    """
     permission_classes = (AllowAny,)
     def get(self, request, job_id):
         connection = django_rq.get_connection()
@@ -290,6 +452,9 @@ class JobResultView(APIView):
             return Response(status=status.HTTP_404_NOT_FOUND)
 
 class APIKeyView(APIView):
+    """
+    A simpler, non-ViewSet view for managing user API keys.
+    """
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
@@ -306,4 +471,43 @@ class APIKeyView(APIView):
     def get(self, request):
         keys = self.request.user.api_keys.all()
         return Response(data={"keys": [{"name": key.name} for key in keys]})
+
+
+class DataCiteFileView(APIView):
+    """
+    Public view for serving DataCite local files without authentication.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, datacite_id):
+        try:
+            datacite = DataCite.objects.get(id=datacite_id)
+            if not datacite.local_file:
+                raise Http404("File not found")
+
+            response = FileResponse(datacite.local_file.open('rb'))
+            response['Content-Disposition'] = f'inline; filename="{datacite.local_file.name.split("/")[-1]}"'
+            return response
+        except DataCite.DoesNotExist:
+            raise Http404("DataCite not found")
+
+
+class DataCiteMediaView(APIView):
+    """
+    Public view for serving DataCite metadata and alternative session files.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, filepath):
+        storage = DataCiteLocalStorage()
+        if not storage.exists(filepath):
+            raise Http404("File not found")
+
+        try:
+            f = storage.open(filepath, 'rb')
+            response = FileResponse(f, content_type='application/json')
+            response['Content-Disposition'] = f'inline; filename="{filepath.split("/")[-1]}"'
+            return response
+        except Exception as e:
+            raise Http404(f"File could not be opened: {e}")
 

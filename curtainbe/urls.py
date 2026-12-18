@@ -15,18 +15,25 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.urls import path, include
+from django.conf import settings
+from django.conf.urls.static import static
 from rest_framework import routers
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from curtain.view_sets import UserViewSet, KinaseLibraryViewSet, DataFilterListViewSet, CurtainViewSet, \
-    UserAPIKeyViewSets, UserPublicKeyViewSets, DataCiteViewSets
+    UserAPIKeyViewSets, UserPublicKeyViewSets, DataCiteViewSets, AnnouncementViewSet, PermanentLinkRequestViewSet, \
+    CurtainCollectionViewSet
 from curtain.views import LogoutView, UserView, SitePropertiesView, ORCIDOAUTHView, KinaseLibraryProxyView, \
     DownloadStatsView, InteractomeAtlasProxyView, PrimitiveStatsTestView, CompareSessionView, StatsView, JobResultView, \
-    APIKeyView
+    APIKeyView, DataCiteFileView, CustomTokenObtainPairView, DataCiteMediaView
+from curtain.chunked_upload import CurtainChunkedUploadView
+from curtain.admin import admin_dashboard
 from django.contrib import admin
+from django.http import HttpResponse
 
-#from curtain.contrib import admin
-#from curtain.urls import path
+def health_check(request):
+    return HttpResponse("OK")
+
 router = routers.DefaultRouter()
 router.register(r'users', UserViewSet)
 router.register(r'kinase_library', KinaseLibraryViewSet)
@@ -34,15 +41,14 @@ router.register(r'data_filter_list', DataFilterListViewSet)
 router.register(r'curtain', CurtainViewSet)
 router.register(r'api_key', UserAPIKeyViewSets)
 router.register(r'datacite', DataCiteViewSets)
-#router.register(r'userapikey', UserAPIKeyViewSets)
-#router.register(r'userpublickey', UserPublicKeyViewSets)
-admin.site.site_header = "CURTAIN Admin"
-admin.site.site_title = "CURTAIN Admin Portal"
-admin.site.index_title = "Welcome to CURTAIN data sharing and exploration admin portal"
+router.register(r'announcements', AnnouncementViewSet)
+router.register(r'permanent-link-requests', PermanentLinkRequestViewSet)
+router.register(r'curtain-collections', CurtainCollectionViewSet)
 
 urlpatterns = [
+    path('health/', health_check, name='health_check'),
     path('', include(router.urls)),
-    path('token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('api-auth/', include('rest_framework.urls', namespace='rest_framework')),
     path('logout/', LogoutView.as_view(), name='auth_logout'),
@@ -56,5 +62,13 @@ urlpatterns = [
     path('compare-session/', CompareSessionView.as_view(), name='compare_session'),
     path('stats/summary/<int:last_n_days>/', StatsView.as_view(), name="stats_summary"),
     path(r'job/<str:job_id>/', JobResultView.as_view(), name='job_result'),
+    path('datacite/file/<int:datacite_id>/', DataCiteFileView.as_view(), name='datacite_file'),
+    path('media/datacite/<path:filepath>', DataCiteMediaView.as_view(), name='datacite_media'),
+    path('curtain-chunked-upload/', CurtainChunkedUploadView.as_view(), name='curtain_chunked_upload'),
+    path('curtain-chunked-upload/<uuid:pk>/', CurtainChunkedUploadView.as_view(), name='curtain_chunked_upload_detail'),
+    path('admin/dashboard/', admin.site.admin_view(admin_dashboard), name='admin_dashboard'),
     path('admin/', admin.site.urls),
 ]
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

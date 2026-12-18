@@ -1,0 +1,122 @@
+{% extends "admin/base_site.html" %}
+{% load i18n admin_urls %}
+
+{% block extrahead %}
+{{ block.super }}
+<style>
+    .mgr-back {
+        margin-bottom: 20px;
+    }
+    .mgr-info {
+        margin-bottom: 20px;
+        padding: 15px;
+        background: var(--darkened-bg, #f8f9fa);
+        border: 1px solid var(--hairline-color, #dee2e6);
+        border-radius: 4px;
+        color: var(--body-fg, #333);
+    }
+    .mgr-table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+    .mgr-table thead tr {
+        background: var(--primary, #417690);
+        color: var(--primary-fg, white);
+    }
+    .mgr-table th {
+        padding: 10px;
+        text-align: left;
+        color: var(--primary-fg, white);
+    }
+    .mgr-table td {
+        padding: 10px;
+        border-bottom: 1px solid var(--hairline-color, #ddd);
+        color: var(--body-fg, #333);
+    }
+    .mgr-table tr.row-disabled {
+        background: var(--message-warning-bg, #ffc);
+    }
+    .status-enabled { color: #28a745; font-weight: bold; }
+    .status-disabled { color: var(--delete-button-bg, #dc3545); font-weight: bold; }
+    .mgr-bulk {
+        margin-top: 20px;
+        padding: 15px;
+        background: var(--darkened-bg, #e8f4fd);
+        border: 1px solid var(--hairline-color, #dee2e6);
+        border-radius: 4px;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="mgr-back">
+    <a href="{% url 'admin:curtain_curtaincollection_change' collection.id %}" class="button">&larr; Back to Collection</a>
+</div>
+
+<div class="mgr-info">
+    <strong>Collection:</strong> {{ collection.name }}<br>
+    <strong>Owner:</strong> {{ collection.owner.username }}<br>
+    <strong>Total Curtains:</strong> {{ curtains.count }}<br>
+    <strong>Enabled:</strong> {{ curtains|length }} curtain(s)
+</div>
+
+{% if curtains %}
+<table class="mgr-table">
+    <thead>
+        <tr>
+            <th>Link ID</th>
+            <th>Type</th>
+            <th>Created</th>
+            <th style="text-align: center;">Status</th>
+            <th style="text-align: center;">Action</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for curtain in curtains %}
+        <tr {% if not curtain.enable %}class="row-disabled"{% endif %}>
+            <td>
+                <a href="{% url 'admin:curtain_curtain_change' curtain.id %}" target="_blank">
+                    {{ curtain.link_id|truncatechars:20 }}
+                </a>
+            </td>
+            <td>{{ curtain.curtain_type }}</td>
+            <td>{{ curtain.created|date:"Y-m-d H:i" }}</td>
+            <td style="text-align: center;">
+                {% if curtain.enable %}
+                    <span class="status-enabled">&#10003; Enabled</span>
+                {% else %}
+                    <span class="status-disabled">&#10007; Disabled</span>
+                {% endif %}
+            </td>
+            <td style="text-align: center;">
+                <form method="post" style="display: inline;">
+                    {% csrf_token %}
+                    <input type="hidden" name="curtain_id" value="{{ curtain.id }}">
+                    {% if curtain.enable %}
+                        <input type="hidden" name="action" value="disable">
+                        <button type="submit" class="button" style="background: var(--delete-button-bg, #ba2121); color: white; padding: 5px 15px;">Disable</button>
+                    {% else %}
+                        <input type="hidden" name="action" value="enable">
+                        <button type="submit" class="button" style="background: #28a745; color: white; padding: 5px 15px;">Enable</button>
+                    {% endif %}
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+
+<div class="mgr-bulk">
+    <strong>Bulk Actions:</strong>
+    <a href="{% url 'admin:curtain_curtaincollection_changelist' %}?action=enable_all_curtains&_selected_action={{ collection.id }}"
+       onclick="return confirm('Enable all curtains in this collection?');"
+       class="button" style="margin-left: 20px; background: #28a745; color: white;">Enable All</a>
+    <a href="{% url 'admin:curtain_curtaincollection_changelist' %}?action=disable_all_curtains&_selected_action={{ collection.id }}"
+       onclick="return confirm('Disable all curtains in this collection?');"
+       class="button" style="margin-left: 10px; background: var(--delete-button-bg, #ba2121); color: white;">Disable All</a>
+</div>
+{% else %}
+<p>No curtains in this collection.</p>
+{% endif %}
+
+{% endblock %}
